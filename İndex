@@ -1,11 +1,3 @@
-import { initializeApp } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  User,
-} from 'firebase/auth';
 import {
   AlertCircle,
   AlertTriangle,
@@ -23,12 +15,14 @@ import {
   Lock,
   LockOpen,
   LogOut,
+  Mail,
   MessageCircle,
   Minus,
   Plus,
   RefreshCw,
   Save,
   Search,
+  ShieldCheck,
   Trash2,
   Upload,
   UserPlus,
@@ -46,11 +40,15 @@ import {
   useState,
 } from 'react';
 import * as XLSX from 'xlsx';
-import firebaseConfig from '../firebase-applet-config.json';
 
 // ============================================================================
 // 1. TİPLER
 // ============================================================================
+
+export interface AuthUser {
+  email: string | null;
+  displayName?: string | null;
+}
 
 export interface Product {
   id: string;
@@ -111,6 +109,7 @@ export interface AppState {
   saveCount: number;
   rosterVersion?: number;
   catalogVersion?: number;
+  authorizedEmails?: string[];
 }
 
 export type ActiveTab = 'ledger' | 'accounts' | 'people' | 'products' | 'history';
@@ -299,6 +298,7 @@ function createInitialState(): AppState {
     saveCount: 1,
     rosterVersion: CURRENT_ROSTER_VERSION,
     catalogVersion: CURRENT_CATALOG_VERSION,
+    authorizedEmails: [PRIMARY_OWNER_EMAIL],
   };
 }
 
@@ -418,6 +418,115 @@ function getAccountTodayStats(account?: PersonPeriodAccount): {
 // ============================================================================
 
 const STORAGE_KEY = 'esnaf_defteri_state_v1';
+const PRIMARY_OWNER_EMAIL = 'hamza.alsac42@gmail.com';
+
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function getAuthorizedEmails(state?: Pick<AppState, 'authorizedEmails'> | null): string[] {
+  const set = new Set<string>([PRIMARY_OWNER_EMAIL]);
+  for (const email of state?.authorizedEmails ?? []) {
+    const normalized = normalizeEmail(email);
+    if (normalized) set.add(normalized);
+  }
+  return Array.from(set);
+}
+
+function isEmailAuthorized(email: string | null | undefined, state?: AppState | null): boolean {
+  if (!email) return false;
+  const normalized = normalizeEmail(email);
+  if (normalized === PRIMARY_OWNER_EMAIL) return true;
+
+  if (state) {
+    return getAuthorizedEmails(state).includes(normalized);
+  }
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<AppState>;
+      return getAuthorizedEmails(parsed).includes(normalized);
+    }
+  } catch {
+    // Ignore localStorage parse failures
+  }
+  return false;
+}
+
+function normalizeAndMigrateState(parsed: AppState): {
+  state: AppState;
+  changed: boolean;
+} {
+  const needsRosterMigration = (parsed.rosterVersion ?? 1) < CURRENT_ROSTER_VERSION;
+  const needsCatalogMigration = (parsed.catalogVersion ?? 1) < CURRENT_CATALOG_VERSION;
+  const nextPeople = needsRosterMigration ? createInitialPeople() : parsed.people;
+  const nextProducts = needsCatalogMigration ? [...INITIAL_PRODUCTS] : parsed.products;
+
+  let activePeriodId = parsed.activePeriodId;
+  const migratedPeriods = parsed.periods.map((period) => {
+    let updatedPeriod = period;
+    if (period.label.includes(' - ')) {
+      const next = getNextYearMonth(period.year, period.month);
+      const nextId = getPeriodId(next.year, next.month);
+      if (activePeriodId === period.id) {
+        activePeriodId = nextId;
+      }
+      updatedPeriod = {
+        ...updatedPeriod,
+        id: nextId,
+        year: next.year,
+        month: next.month,
+        label: getPeriodLabel(next.year, next.month),
+      };
+    } else if (!period.label.startsWith('15 ')) {
+      updatedPeriod = {
+        ...updatedPeriod,
+        label: getPeriodLabel(period.year, period.month),
+      };
+    }
+
+    if (needsRosterMigration) {
+      const accounts = { ...updatedPeriod.accounts };
+      for (const person of nextPeople) {
+        if (!accounts[person.id]) {
+          accounts[person.id] = createEmptyAccount(person.id, 0);
+        }
+      }
+      updatedPeriod = {
+        ...updatedPeriod,
+        accounts,
+      };
+    }
+
+    if (needsCatalogMigration && updatedPeriod.status === 'open') {
+      updatedPeriod = {
+        ...updatedPeriod,
+        productsSnapshot: [...INITIAL_PRODUCTS],
+      };
+    }
+
+    return updatedPeriod;
+  });
+
+  const authorizedEmails = getAuthorizedEmails(parsed);
+
+  const migratedState: AppState = {
+    ...parsed,
+    products: nextProducts,
+    people: nextPeople,
+    activePeriodId,
+    periods: migratedPeriods,
+    rosterVersion: CURRENT_ROSTER_VERSION,
+    catalogVersion: CURRENT_CATALOG_VERSION,
+    authorizedEmails,
+  };
+
+  return {
+    state: migratedState,
+    changed: needsRosterMigration || needsCatalogMigration,
+  };
+}
 
 function loadAppState(): AppState {
   try {
@@ -438,68 +547,8 @@ function loadAppState(): AppState {
       return createInitialState();
     }
 
-    const needsRosterMigration = (parsed.rosterVersion ?? 1) < CURRENT_ROSTER_VERSION;
-    const needsCatalogMigration = (parsed.catalogVersion ?? 1) < CURRENT_CATALOG_VERSION;
-    const nextPeople = needsRosterMigration ? createInitialPeople() : parsed.people;
-    const nextProducts = needsCatalogMigration ? [...INITIAL_PRODUCTS] : parsed.products;
-
-    let activePeriodId = parsed.activePeriodId;
-    const migratedPeriods = parsed.periods.map((period) => {
-      let updatedPeriod = period;
-      if (period.label.includes(' - ')) {
-        const next = getNextYearMonth(period.year, period.month);
-        const nextId = getPeriodId(next.year, next.month);
-        if (activePeriodId === period.id) {
-          activePeriodId = nextId;
-        }
-        updatedPeriod = {
-          ...updatedPeriod,
-          id: nextId,
-          year: next.year,
-          month: next.month,
-          label: getPeriodLabel(next.year, next.month),
-        };
-      } else if (!period.label.startsWith('15 ')) {
-        updatedPeriod = {
-          ...updatedPeriod,
-          label: getPeriodLabel(period.year, period.month),
-        };
-      }
-
-      if (needsRosterMigration) {
-        const accounts = { ...updatedPeriod.accounts };
-        for (const person of nextPeople) {
-          if (!accounts[person.id]) {
-            accounts[person.id] = createEmptyAccount(person.id, 0);
-          }
-        }
-        updatedPeriod = {
-          ...updatedPeriod,
-          accounts,
-        };
-      }
-
-      if (needsCatalogMigration && updatedPeriod.status === 'open') {
-        updatedPeriod = {
-          ...updatedPeriod,
-          productsSnapshot: [...INITIAL_PRODUCTS],
-        };
-      }
-
-      return updatedPeriod;
-    });
-
-    const migratedState: AppState = {
-      ...parsed,
-      products: nextProducts,
-      people: nextPeople,
-      activePeriodId,
-      periods: migratedPeriods,
-      rosterVersion: CURRENT_ROSTER_VERSION,
-      catalogVersion: CURRENT_CATALOG_VERSION,
-    };
-
-    if (needsRosterMigration || needsCatalogMigration) {
+    const { state: migratedState, changed } = normalizeAndMigrateState(parsed);
+    if (changed) {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(migratedState));
     }
 
@@ -623,64 +672,236 @@ function exportPeriodToExcel(period: Period, people: Person[], activeProducts: P
 // 5. GOOGLE OAUTH & GOOGLE DRIVE REST V3 SERVİSİ
 // ============================================================================
 
-const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+const GOOGLE_OAUTH_CLIENT_ID =
+  import.meta.env.VITE_GOOGLE_CLIENT_ID ||
+  '369672237023-c1n07qpv0mqp3ida1c5mlj6lbffk71c0.apps.googleusercontent.com';
+
+const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const SCOPES = [
+  DRIVE_FILE_SCOPE,
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+];
 const PRIMARY_DRIVE_FILE_NAME = 'esnaf-defteri-kayit.json';
 
-const firebaseApp = initializeApp(firebaseConfig);
-const auth = getAuth(firebaseApp);
-
-const googleProvider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  googleProvider.addScope(scope);
+interface GisTokenResponse {
+  access_token?: string;
+  expires_in?: number;
+  scope?: string;
+  error?: string;
+  error_description?: string;
 }
 
-let isSigningIn = false;
-let cachedAccessToken: string | null = null;
-
-function initAuth(
-  onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: () => void
-) {
-  return onAuthStateChanged(auth, async (user: User | null) => {
-    if (user) {
-      if (cachedAccessToken) {
-        if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        if (onAuthFailure) onAuthFailure();
-      }
-    } else {
-      cachedAccessToken = null;
-      if (onAuthFailure) onAuthFailure();
-    }
-  });
+interface GisClientError {
+  type?: string;
+  message?: string;
 }
 
-async function googleSignIn(): Promise<{
-  user: User;
-  accessToken: string;
-} | null> {
-  try {
-    isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Google Drive erişim jetonu alınamadı.');
-    }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: {
+          initTokenClient: (config: {
+            client_id: string;
+            scope: string;
+            callback: (response: GisTokenResponse) => void;
+            error_callback?: (error: GisClientError) => void;
+          }) => GisTokenClient;
+          hasGrantedAllScopes?: (
+            tokenResponse: GisTokenResponse,
+            firstScope: string,
+            ...restScopes: string[]
+          ) => boolean;
+          revoke?: (token: string, done?: () => void) => void;
+        };
+      };
+    };
   }
 }
 
+let cachedAccessToken: string | null = null;
+let tokenExpiresAt = 0;
+
+function ensureGoogleIdentityLoaded(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Tarayıcı ortamı bulunamadı.'));
+  }
+  if (window.google?.accounts?.oauth2) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve, reject) => {
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      'script[src*="accounts.google.com/gsi/client"]'
+    );
+    let settled = false;
+
+    const finishSuccess = () => {
+      if (settled) return;
+      if (window.google?.accounts?.oauth2) {
+        settled = true;
+        window.clearTimeout(timeoutId);
+        window.clearInterval(pollId);
+        resolve();
+      }
+    };
+
+    const finishError = (reason: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      window.clearInterval(pollId);
+      reject(new Error(reason));
+    };
+
+    const timeoutId = window.setTimeout(() => {
+      finishError(
+        'Google giriş servisi (accounts.google.com) yüklenemedi. İnternet bağlantınızı ve reklam engelleyici ayarlarınızı kontrol edin.'
+      );
+    }, 10000);
+
+    const pollId = window.setInterval(finishSuccess, 100);
+
+    if (existingScript) {
+      existingScript.addEventListener('load', finishSuccess, { once: true });
+      existingScript.addEventListener(
+        'error',
+        () => finishError('Google giriş betiği yüklenirken ağ hatası oluştu.'),
+        { once: true }
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.defer = true;
+    script.onload = finishSuccess;
+    script.onerror = () =>
+      finishError('Google giriş betiği yüklenirken ağ hatası oluştu.');
+    document.head.appendChild(script);
+  });
+}
+
+async function fetchGoogleUserProfile(accessToken: string): Promise<AuthUser> {
+  const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    throw new Error('Google hesap bilgileri doğrulanamadı.');
+  }
+  const data = (await res.json()) as {
+    email?: string;
+    name?: string;
+    email_verified?: boolean;
+  };
+  if (!data.email || data.email_verified === false) {
+    throw new Error('Doğrulanmış Gmail adresi alınamadı.');
+  }
+  return {
+    email: data.email,
+    displayName: data.name ?? null,
+  };
+}
+
+function revokeGoogleTokenQuietly(token: string | null): void {
+  if (!token) return;
+  try {
+    window.google?.accounts?.oauth2?.revoke?.(token, () => {});
+  } catch {
+    // Ignore revoke failures on sign-out
+  }
+}
+
+async function googleSignIn(): Promise<{
+  user: AuthUser;
+  accessToken: string;
+} | null> {
+  await ensureGoogleIdentityLoaded();
+
+  const oauth2 = window.google?.accounts?.oauth2;
+  if (!oauth2) {
+    throw new Error('Google OAuth istemcisi başlatılamadı.');
+  }
+
+  const tokenResponse = await new Promise<GisTokenResponse>((resolve, reject) => {
+    const client = oauth2.initTokenClient({
+      client_id: GOOGLE_OAUTH_CLIENT_ID,
+      scope: SCOPES.join(' '),
+      callback: (response) => {
+        if (response.error) {
+          const err = new Error(response.error_description || response.error) as Error & {
+            code?: string;
+          };
+          err.code = response.error;
+          reject(err);
+          return;
+        }
+        resolve(response);
+      },
+      error_callback: (error) => {
+        const err = new Error(error.message || error.type || 'Google giriş penceresi hatası') as Error & {
+          code?: string;
+        };
+        err.code = error.type;
+        reject(err);
+      },
+    });
+
+    client.requestAccessToken({ prompt: 'select_account consent' });
+  });
+
+  if (!tokenResponse.access_token) {
+    throw new Error('Google Drive erişim jetonu alınamadı.');
+  }
+
+  const hasDriveScope = oauth2.hasGrantedAllScopes
+    ? oauth2.hasGrantedAllScopes(tokenResponse, DRIVE_FILE_SCOPE)
+    : Boolean(tokenResponse.scope && tokenResponse.scope.includes(DRIVE_FILE_SCOPE));
+
+  if (!hasDriveScope) {
+    revokeGoogleTokenQuietly(tokenResponse.access_token);
+    throw new Error(
+      'Google Drive erişim izni verilmedi. Açılan Google penceresinde Drive kutucuğunu işaretleyip tekrar deneyin.'
+    );
+  }
+
+  const accessToken = tokenResponse.access_token;
+  let user: AuthUser;
+  try {
+    user = await fetchGoogleUserProfile(accessToken);
+  } catch (err) {
+    revokeGoogleTokenQuietly(accessToken);
+    throw err;
+  }
+
+  const ttlSeconds = Math.max(60, (tokenResponse.expires_in ?? 3600) - 60);
+  cachedAccessToken = accessToken;
+  tokenExpiresAt = Date.now() + ttlSeconds * 1000;
+
+  return { user, accessToken };
+}
+
 async function getAccessToken(): Promise<string | null> {
+  if (!cachedAccessToken) return null;
+  if (Date.now() >= tokenExpiresAt) {
+    cachedAccessToken = null;
+    tokenExpiresAt = 0;
+    return null;
+  }
   return cachedAccessToken;
 }
 
 async function logout(): Promise<void> {
-  await auth.signOut();
+  const tokenToRevoke = cachedAccessToken;
   cachedAccessToken = null;
+  tokenExpiresAt = 0;
+  revokeGoogleTokenQuietly(tokenToRevoke);
 }
 
 async function requireToken(): Promise<string> {
@@ -689,6 +910,58 @@ async function requireToken(): Promise<string> {
     throw new Error('AUTH_REQUIRED');
   }
   return token;
+}
+
+async function parseDriveErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as {
+      error?: {
+        message?: string;
+        errors?: { reason?: string; message?: string }[];
+      };
+    };
+    const detail = data?.error?.errors?.[0]?.message || data?.error?.message;
+    const reason = data?.error?.errors?.[0]?.reason;
+    if (detail) {
+      return `${fallback} (HTTP ${res.status}${reason ? ` · ${reason}` : ''}: ${detail})`;
+    }
+  } catch {
+    // Ignore JSON parsing failure on non-JSON error responses
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+function formatGoogleAuthErrorMessage(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const message = err instanceof Error ? err.message : '';
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+  if (code === 'popup_failed_to_open' || code === 'auth/popup-blocked') {
+    return 'Açılır pencere tarayıcı tarafından engellendi. Lütfen adres çubuğundan pop-up izni verip tekrar deneyin.';
+  }
+  if (
+    code === 'popup_closed' ||
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request'
+  ) {
+    return 'Google giriş penceresi tamamlanmadan kapatıldı. Tekrar deneyip Drive izinlerini onaylayın.';
+  }
+  if (code === 'access_denied') {
+    return 'Google giriş veya Drive erişim izni reddedildi. Tekrar deneyip gerekli izinleri onaylayın.';
+  }
+  if (code === 'origin_mismatch' || message.toLowerCase().includes('origin_mismatch')) {
+    return `Bu adres (${origin}) Google Cloud OAuth "Yetkili JavaScript kaynakları" listesinde tanımlı değil.`;
+  }
+  if (code === 'invalid_client' || message.toLowerCase().includes('invalid_client')) {
+    return 'Google OAuth Client ID geçersiz veya bu alan adı için yapılandırılmamış.';
+  }
+  if (message) {
+    return code && !message.includes(code) ? `${message} (${code})` : message;
+  }
+  return 'Gmail girişi veya Google Drive bağlantısı tamamlanamadı. Lütfen Drive iznini onaylayarak tekrar deneyin.';
 }
 
 async function listAppDriveFiles(): Promise<DriveFileSummary[]> {
@@ -705,7 +978,7 @@ async function listAppDriveFiles(): Promise<DriveFileSummary[]> {
     throw new Error('AUTH_REQUIRED');
   }
   if (!res.ok) {
-    throw new Error(`Google Drive dosya listesi alınamadı (${res.status})`);
+    throw new Error(await parseDriveErrorMessage(res, 'Google Drive dosya listesi alınamadı'));
   }
 
   const data = (await res.json()) as { files?: DriveFileSummary[] };
@@ -728,7 +1001,7 @@ async function findPrimaryDriveFile(): Promise<DriveFileSummary | null> {
     throw new Error('AUTH_REQUIRED');
   }
   if (!res.ok) {
-    throw new Error(`Google Drive araması başarısız (${res.status})`);
+    throw new Error(await parseDriveErrorMessage(res, 'Google Drive araması başarısız'));
   }
 
   const data = (await res.json()) as { files?: DriveFileSummary[] };
@@ -771,7 +1044,7 @@ async function createDriveJsonFile(
     throw new Error('AUTH_REQUIRED');
   }
   if (!res.ok) {
-    throw new Error(`Google Drive dosya oluşturulamadı (${res.status})`);
+    throw new Error(await parseDriveErrorMessage(res, 'Google Drive dosya oluşturulamadı'));
   }
 
   return (await res.json()) as DriveFileSummary;
@@ -800,7 +1073,7 @@ async function updateDriveJsonFile(
     throw new Error('AUTH_REQUIRED');
   }
   if (!res.ok) {
-    throw new Error(`Google Drive dosyası güncellenemedi (${res.status})`);
+    throw new Error(await parseDriveErrorMessage(res, 'Google Drive dosyası güncellenemedi'));
   }
 
   return (await res.json()) as DriveFileSummary;
@@ -833,7 +1106,7 @@ async function readDriveJsonFile(fileId: string): Promise<AppState> {
     throw new Error('AUTH_REQUIRED');
   }
   if (!res.ok) {
-    throw new Error(`Google Drive dosyası okunamadı (${res.status})`);
+    throw new Error(await parseDriveErrorMessage(res, 'Google Drive dosyası okunamadı'));
   }
 
   return (await res.json()) as AppState;
@@ -847,17 +1120,21 @@ function GoogleSignInButton({
   onClick,
   disabled = false,
   label = 'Google ile Giriş Yap',
+  fullWidth = false,
 }: {
   onClick: () => void;
   disabled?: boolean;
   label?: string;
+  fullWidth?: boolean;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="inline-flex h-8 items-center gap-2.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 shadow-2xs whitespace-nowrap shrink-0 transition-colors hover:bg-slate-50 active:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+      className={`inline-flex items-center justify-center gap-2.5 rounded-lg border border-slate-300 bg-white font-semibold text-slate-800 shadow-2xs whitespace-nowrap transition-colors hover:bg-slate-50 active:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60 ${
+        fullWidth ? 'h-11 w-full px-4 text-sm' : 'h-8 shrink-0 px-3 text-xs font-medium'
+      }`}
     >
       <span className="h-4 w-4 shrink-0" aria-hidden="true">
         <svg
@@ -887,6 +1164,243 @@ function GoogleSignInButton({
       </span>
       <span>{label}</span>
     </button>
+  );
+}
+
+function LoginGate({
+  onLogin,
+  onContinueWithoutDrive,
+  verifiedUserEmail,
+  isBusy,
+  statusText,
+  errorMessage,
+}: {
+  onLogin: () => void;
+  onContinueWithoutDrive?: () => void;
+  verifiedUserEmail?: string | null;
+  isBusy: boolean;
+  statusText: string | null;
+  errorMessage: string | null;
+}) {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-12">
+      <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-700 text-white">
+            <ShieldCheck className="h-6 w-6" aria-hidden="true" />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight text-slate-900">
+              Esnaf Defteri
+            </h1>
+            <p className="text-xs font-medium text-slate-500">
+              Yetkili Gmail Girişi ve Google Drive Koruması
+            </p>
+          </div>
+        </div>
+
+        <p className="mt-5 text-sm leading-relaxed text-slate-600">
+          Müşteri kayıtları ve cari hesaplar gizlilik nedeniyle kilitlidir. Verileri görüntülemek ve işlemek için yetkili Gmail hesabınızla giriş yaparak Google Drive bağlantısını etkinleştirin.
+        </p>
+
+        <div className="mt-5 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700">
+          <div className="flex items-start gap-2">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+            <span>Yalnızca yetkili Gmail hesapları deftere erişebilir; diğer hesaplar engellenir.</span>
+          </div>
+          <div className="flex items-start gap-2">
+            <Cloud className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+            <span>
+              Giriş yapıldığında Google Drive’daki <strong>{PRIMARY_DRIVE_FILE_NAME}</strong> dosyası otomatik yüklenir ve 3 saniyede bir yedekleme başlar.
+            </span>
+          </div>
+        </div>
+
+        {errorMessage && (
+          <div
+            role="alert"
+            className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-3 text-xs font-medium leading-relaxed text-red-800"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+            <span className="break-words">{errorMessage}</span>
+          </div>
+        )}
+
+        <div className="mt-6 space-y-2.5">
+          <GoogleSignInButton
+            onClick={onLogin}
+            disabled={isBusy}
+            fullWidth
+            label={
+              isBusy
+                ? statusText ?? 'Giriş yapılıyor ve Drive hazırlanıyor...'
+                : verifiedUserEmail
+                  ? 'Drive İzniyle Tekrar Bağlan'
+                  : 'Gmail ile Giriş Yap ve Drive’ı Etkinleştir'
+            }
+          />
+
+          {verifiedUserEmail && onContinueWithoutDrive && (
+            <button
+              type="button"
+              onClick={onContinueWithoutDrive}
+              disabled={isBusy}
+              className="flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-4 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 disabled:opacity-60"
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              <span>
+                Yetkili Gmail Doğrulandı ({verifiedUserEmail}) · Yerel Modda Devam Et
+              </span>
+            </button>
+          )}
+        </div>
+
+        <p className="mt-4 text-center text-[11px] text-slate-400">
+          Açılan Google penceresinden hesabınızı seçip Google Drive erişim kutucuğunu onaylayın.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function AuthorizedEmailsModal({
+  isOpen,
+  emails,
+  currentUserEmail,
+  onAddEmail,
+  onRemoveEmail,
+  onClose,
+}: {
+  isOpen: boolean;
+  emails: string[];
+  currentUserEmail: string | null;
+  onAddEmail: (email: string) => void;
+  onRemoveEmail: (email: string) => void;
+  onClose: () => void;
+}) {
+  const [newEmail, setNewEmail] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+
+  if (!isOpen) return null;
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = normalizeEmail(newEmail);
+    if (!cleaned || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) {
+      setFormError('Geçerli bir Gmail / e-posta adresi giriniz.');
+      return;
+    }
+    if (emails.includes(cleaned)) {
+      setFormError('Bu adres zaten yetkili listede yer alıyor.');
+      return;
+    }
+    setFormError(null);
+    onAddEmail(cleaned);
+    setNewEmail('');
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="authorized-emails-title"
+    >
+      <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-lg">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="h-5 w-5 text-emerald-700" aria-hidden="true" />
+            <h2 id="authorized-emails-title" className="text-base font-bold text-slate-900">
+              Yetkili Gmail Hesapları
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Kapat"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="mt-2 text-xs leading-relaxed text-slate-500">
+          Yalnızca bu listedeki Gmail adresleri giriş yapıp defteri görebilir. Liste Google Drive kaydınızla birlikte saklanır.
+        </p>
+
+        <form onSubmit={handleSubmit} className="mt-4 flex items-center gap-2">
+          <input
+            type="email"
+            value={newEmail}
+            onChange={(e) => {
+              setNewEmail(e.target.value);
+              if (formError) setFormError(null);
+            }}
+            placeholder="ornek@gmail.com"
+            aria-label="Yeni yetkili Gmail adresi"
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Ekle</span>
+          </button>
+        </form>
+
+        {formError && (
+          <p className="mt-2 text-xs font-medium text-red-700">{formError}</p>
+        )}
+
+        <div className="mt-4 max-h-56 divide-y divide-slate-100 overflow-y-auto rounded-lg border border-slate-200">
+          {emails.map((email) => {
+            const isOwner = email === PRIMARY_OWNER_EMAIL;
+            const isCurrent = currentUserEmail && normalizeEmail(currentUserEmail) === email;
+            return (
+              <div
+                key={email}
+                className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Mail className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                  <span className="truncate font-medium text-slate-900">{email}</span>
+                  {isOwner && (
+                    <span className="shrink-0 font-semibold text-emerald-700">
+                      (Ana Yönetici)
+                    </span>
+                  )}
+                  {isCurrent && !isOwner && (
+                    <span className="shrink-0 text-slate-500">(Aktif)</span>
+                  )}
+                </div>
+
+                {!isOwner && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveEmail(email)}
+                    className="shrink-0 rounded p-1 text-red-600 hover:bg-red-50"
+                    aria-label={`${email} yetkisini kaldır`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="mt-5 flex justify-end">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Kapat
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1230,6 +1744,8 @@ function WorkspaceToolbar({
   onRequestDriveManualSave,
   onRequestDriveNewSnapshot,
   onOpenDriveLoadModal,
+  authorizedEmailsCount,
+  onOpenAuthorizedEmails,
 }: {
   periods: Period[];
   activePeriod: Period;
@@ -1252,6 +1768,8 @@ function WorkspaceToolbar({
   onRequestDriveManualSave: () => void;
   onRequestDriveNewSnapshot: () => void;
   onOpenDriveLoadModal: () => void;
+  authorizedEmailsCount: number;
+  onOpenAuthorizedEmails: () => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isClosed = activePeriod.status === 'closed';
@@ -1415,11 +1933,30 @@ function WorkspaceToolbar({
 
           <div className="flex flex-wrap items-center gap-2">
             {needsDriveAuth ? (
-              <GoogleSignInButton
-                onClick={onGoogleSignIn}
-                disabled={isLoggingIn}
-                label={isLoggingIn ? 'Bağlanıyor...' : 'Google ile Giriş Yap'}
-              />
+              <>
+                <GoogleSignInButton
+                  onClick={onGoogleSignIn}
+                  disabled={isLoggingIn}
+                  label={isLoggingIn ? 'Bağlanıyor...' : 'Drive ile Bağlan'}
+                />
+                <button
+                  type="button"
+                  onClick={onOpenAuthorizedEmails}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 whitespace-nowrap transition-colors hover:bg-slate-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  <span>Yetkili Gmail ({authorizedEmailsCount})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onGoogleLogout}
+                  title="Google hesabından çıkış yap ve ekranı kilitle"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Çıkış</span>
+                </button>
+              </>
             ) : (
               <>
                 <button
@@ -1468,8 +2005,17 @@ function WorkspaceToolbar({
 
                 <button
                   type="button"
+                  onClick={onOpenAuthorizedEmails}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 whitespace-nowrap transition-colors hover:bg-slate-50"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  <span>Yetkili Gmail ({authorizedEmailsCount})</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={onGoogleLogout}
-                  title="Google hesabından çıkış yap"
+                  title="Google hesabından çıkış yap ve ekranı kilitle"
                   className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 whitespace-nowrap transition-colors hover:bg-slate-100 hover:text-slate-900"
                 >
                   <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2922,18 +3468,21 @@ function HistoryView({
 const AUTO_SAVE_INTERVAL_SEC = 3;
 
 export default function App() {
-  const [appState, setAppState] = useState<AppState>(() => loadAppState());
+  const [appState, setAppState] = useState<AppState | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('ledger');
-  const [selectedPersonId, setSelectedPersonId] = useState<string>(
-    () => appState.people[0]?.id ?? ''
-  );
+  const [selectedPersonId, setSelectedPersonId] = useState<string>('');
   const [justSaved, setJustSaved] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [pendingModal, setPendingModal] = useState<PendingModal>(null);
+  const [authEmailsModalOpen, setAuthEmailsModalOpen] = useState<boolean>(false);
 
+  const [isSessionUnlocked, setIsSessionUnlocked] = useState<boolean>(false);
+  const [verifiedFallbackUser, setVerifiedFallbackUser] = useState<AuthUser | null>(null);
   const [needsDriveAuth, setNeedsDriveAuth] = useState<boolean>(true);
-  const [driveUser, setDriveUser] = useState<User | null>(null);
+  const [driveUser, setDriveUser] = useState<AuthUser | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
+  const [loginStatusText, setLoginStatusText] = useState<string | null>(null);
+  const [loginErrorMessage, setLoginErrorMessage] = useState<string | null>(null);
   const [driveAutoSyncEnabled, setDriveAutoSyncEnabled] = useState<boolean>(false);
   const [isDriveSyncing, setIsDriveSyncing] = useState<boolean>(false);
   const [lastDriveSavedAt, setLastDriveSavedAt] = useState<string | null>(null);
@@ -2943,7 +3492,7 @@ export default function App() {
   const [driveFilesLoading, setDriveFilesLoading] = useState<boolean>(false);
   const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
 
-  const stateRef = useRef<AppState>(appState);
+  const stateRef = useRef<AppState | null>(appState);
   stateRef.current = appState;
   const driveFileIdRef = useRef<string | null>(null);
   const driveAutoSyncRef = useRef<boolean>(false);
@@ -2963,23 +3512,9 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (user) => {
-        setDriveUser(user);
-        setNeedsDriveAuth(false);
-      },
-      () => {
-        setDriveUser(null);
-        setNeedsDriveAuth(true);
-        setDriveAutoSyncEnabled(false);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
   const syncToDrivePrimary = useCallback(
     async (silent = false) => {
+      if (!stateRef.current) return;
       if (needsDriveAuthRef.current) {
         setNeedsDriveAuth(true);
         setDriveSyncError(
@@ -3003,12 +3538,17 @@ export default function App() {
       } catch (err) {
         const message = err instanceof Error ? err.message : '';
         if (message === 'AUTH_REQUIRED') {
+          if (stateRef.current) {
+            saveAppState(stateRef.current);
+          }
           setNeedsDriveAuth(true);
           setDriveAutoSyncEnabled(false);
           setDriveSyncError(
-            'Google Drive oturumu sona erdi ve otomatik kayıt yapılamadı. Tekrar giriş yaparak eşitleyin.'
+            'Google Drive oturum süresi doldu. Eşitlemeye devam etmek için "Drive ile Bağlan" butonuna tıklayın.'
           );
-          showToast('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
+          if (!silent) {
+            showToast('Google Drive oturum süresi doldu. Tekrar bağlanın.');
+          }
         } else {
           setDriveSyncError(
             'Google Drive otomatik kaydı başarısız oldu. Bağlantıyı kontrol edip Eşitle butonuna tıklayın.'
@@ -3025,12 +3565,17 @@ export default function App() {
   );
 
   const runAutoSaveCycle = useCallback(() => {
+    if (!stateRef.current) return;
     const { savedAt, saveCount } = saveAppState(stateRef.current);
-    setAppState((current) => ({
-      ...current,
-      lastSavedAt: savedAt,
-      saveCount,
-    }));
+    setAppState((current) =>
+      current
+        ? {
+            ...current,
+            lastSavedAt: savedAt,
+            saveCount,
+          }
+        : current
+    );
 
     if (needsDriveAuthRef.current) {
       setDriveSyncError(
@@ -3051,12 +3596,17 @@ export default function App() {
 
   const performSave = useCallback(
     (showFeedback = false) => {
+      if (!stateRef.current) return;
       const { savedAt, saveCount } = saveAppState(stateRef.current);
-      setAppState((prev) => ({
-        ...prev,
-        lastSavedAt: savedAt,
-        saveCount,
-      }));
+      setAppState((prev) =>
+        prev
+          ? {
+              ...prev,
+              lastSavedAt: savedAt,
+              saveCount,
+            }
+          : prev
+      );
       if (driveAutoSyncRef.current && !needsDriveAuthRef.current) {
         void syncToDrivePrimary(true);
       }
@@ -3069,12 +3619,16 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!appState || !isSessionUnlocked) return;
+
     const interval = window.setInterval(() => {
       runAutoSaveCycle();
     }, AUTO_SAVE_INTERVAL_SEC * 1000);
 
     const handleBeforeUnload = () => {
-      saveAppState(stateRef.current);
+      if (stateRef.current) {
+        saveAppState(stateRef.current);
+      }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
 
@@ -3082,20 +3636,22 @@ export default function App() {
       window.clearInterval(interval);
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [runAutoSaveCycle]);
+  }, [appState !== null, isSessionUnlocked, runAutoSaveCycle]);
 
-  const activePeriod = useMemo(
-    () =>
+  const activePeriod = useMemo(() => {
+    if (!appState) return null;
+    return (
       appState.periods.find((p) => p.id === appState.activePeriodId) ??
-      appState.periods[appState.periods.length - 1],
-    [appState.periods, appState.activePeriodId]
-  );
+      appState.periods[appState.periods.length - 1]
+    );
+  }, [appState]);
 
   useEffect(() => {
+    if (!appState) return;
     if (!appState.people.some((p) => p.id === selectedPersonId)) {
       setSelectedPersonId(appState.people[0]?.id ?? '');
     }
-  }, [appState.people, selectedPersonId]);
+  }, [appState, selectedPersonId]);
 
   const handleManualSave = () => {
     performSave(true);
@@ -3106,22 +3662,128 @@ export default function App() {
     );
   };
 
+  const handleContinueWithoutDrive = () => {
+    if (!verifiedFallbackUser || !isEmailAuthorized(verifiedFallbackUser.email, null)) {
+      return;
+    }
+    const localState = loadAppState();
+    setDriveUser(verifiedFallbackUser);
+    setNeedsDriveAuth(true);
+    setDriveAutoSyncEnabled(false);
+    setIsSessionUnlocked(true);
+    setAppState(localState);
+    setSelectedPersonId(localState.people[0]?.id ?? '');
+    setDriveSyncError(
+      'Google Drive henüz aktif değil. Eşitlemek için "Drive ile Bağlan" veya "Eşitle" butonunu kullanın.'
+    );
+    showToast('Yetkili Gmail doğrulandı. Veriler yerel modda açıldı.');
+  };
+
   const handleGoogleSignIn = async () => {
     setIsLoggingIn(true);
+    setLoginErrorMessage(null);
+    setLoginStatusText('Gmail hesabı doğrulanıyor...');
+
+    let verifiedUser: AuthUser | null = null;
     try {
       const result = await googleSignIn();
-      if (result) {
-        setDriveUser(result.user);
-        setNeedsDriveAuth(false);
-        setPendingModal({ type: 'drive-enable-autosync' });
+      if (!result) return;
+
+      const userEmail = result.user.email ?? '';
+      if (!isEmailAuthorized(userEmail, stateRef.current)) {
+        await logout();
+        setDriveUser(null);
+        setVerifiedFallbackUser(null);
+        setIsSessionUnlocked(false);
+        setNeedsDriveAuth(true);
+        setAppState(null);
+        setLoginErrorMessage(
+          `Erişim reddedildi: "${userEmail || 'Bilinmeyen hesap'}" yetkili Gmail listesinde değil. Verileri yalnızca yetkili hesap görebilir.`
+        );
+        return;
       }
-    } catch {
-      setDriveSyncError(
-        'Google hesabı girişi tamamlanamadı. Eşitlemek için tekrar deneyin.'
-      );
-      showToast('Google girişi tamamlanamadı.');
+
+      verifiedUser = result.user;
+      setVerifiedFallbackUser(result.user);
+
+      setLoginStatusText('Google Drive kontrol ediliyor...');
+      const existingDriveFile = await findPrimaryDriveFile();
+
+      let loadedState: AppState;
+      let driveSavedAt: string;
+      let statusToast: string;
+
+      if (existingDriveFile) {
+        setLoginStatusText('Google Drive kayıtlarınız yükleniyor...');
+        const remote = await readDriveJsonFile(existingDriveFile.id);
+        if (
+          remote &&
+          Array.isArray(remote.products) &&
+          Array.isArray(remote.people) &&
+          Array.isArray(remote.periods) &&
+          remote.periods.length > 0
+        ) {
+          const { state: normalized } = normalizeAndMigrateState(remote);
+          const { savedAt, saveCount } = saveAppState(normalized);
+          loadedState = {
+            ...normalized,
+            lastSavedAt: savedAt,
+            saveCount,
+          };
+          driveFileIdRef.current = existingDriveFile.id;
+          driveSavedAt = existingDriveFile.modifiedTime ?? new Date().toISOString();
+          statusToast = 'Gmail girişi doğrulandı ve Google Drive kayıtlarınız yüklendi.';
+        } else {
+          loadedState = stateRef.current ?? loadAppState();
+          const saved = await saveToPrimaryDriveFile(existingDriveFile.id, loadedState);
+          driveFileIdRef.current = saved.id;
+          driveSavedAt = saved.modifiedTime ?? new Date().toISOString();
+          statusToast = 'Gmail girişi doğrulandı ve Google Drive etkinleştirildi.';
+        }
+      } else {
+        setLoginStatusText('Google Drive’da kayıt dosyası oluşturuluyor...');
+        loadedState = stateRef.current ?? loadAppState();
+        const created = await saveToPrimaryDriveFile(null, loadedState);
+        driveFileIdRef.current = created.id;
+        driveSavedAt = created.modifiedTime ?? new Date().toISOString();
+        statusToast = 'Google Drive etkinleştirildi ve ilk kaydınız Drive’a oluşturuldu.';
+      }
+
+      setDriveUser(result.user);
+      setVerifiedFallbackUser(result.user);
+      setIsSessionUnlocked(true);
+      setNeedsDriveAuth(false);
+      setAppState(loadedState);
+      setSelectedPersonId(loadedState.people[0]?.id ?? '');
+      setLastDriveSavedAt(driveSavedAt);
+      setDriveAutoSyncEnabled(true);
+      setDriveSyncError(null);
+      showToast(statusToast);
+    } catch (err) {
+      const detailedError = formatGoogleAuthErrorMessage(err);
+      if (!verifiedUser) {
+        await logout();
+        driveFileIdRef.current = null;
+        setDriveUser(null);
+        setVerifiedFallbackUser(null);
+        setIsSessionUnlocked(false);
+        setNeedsDriveAuth(true);
+        setAppState(null);
+        setDriveAutoSyncEnabled(false);
+        setLoginErrorMessage(detailedError);
+      } else if (isSessionUnlocked && stateRef.current) {
+        setNeedsDriveAuth(true);
+        setDriveAutoSyncEnabled(false);
+        setDriveSyncError(detailedError);
+        showToast(detailedError);
+      } else {
+        setNeedsDriveAuth(true);
+        setDriveAutoSyncEnabled(false);
+        setLoginErrorMessage(detailedError);
+      }
     } finally {
       setIsLoggingIn(false);
+      setLoginStatusText(null);
     }
   };
 
@@ -3138,15 +3800,19 @@ export default function App() {
   };
 
   const handleGoogleLogout = async () => {
+    if (stateRef.current) {
+      saveAppState(stateRef.current);
+    }
     await logout();
     driveFileIdRef.current = null;
     setDriveUser(null);
+    setVerifiedFallbackUser(null);
+    setIsSessionUnlocked(false);
     setNeedsDriveAuth(true);
+    setAppState(null);
     setDriveAutoSyncEnabled(false);
-    setDriveSyncError(
-      'Google Drive oturumu kapatıldı. Otomatik kayıt için Google hesabıyla giriş yapın.'
-    );
-    showToast('Google Drive oturumu kapatıldı.');
+    setDriveSyncError(null);
+    setLoginErrorMessage(null);
   };
 
   const handleToggleDriveAutoSync = () => {
@@ -3175,7 +3841,7 @@ export default function App() {
 
   const handleConfirmCreateDriveSnapshot = async () => {
     setPendingModal(null);
-    if (needsDriveAuthRef.current) {
+    if (!stateRef.current || needsDriveAuthRef.current) {
       setNeedsDriveAuth(true);
       return;
     }
@@ -3195,8 +3861,9 @@ export default function App() {
       const message = err instanceof Error ? err.message : '';
       if (message === 'AUTH_REQUIRED') {
         setNeedsDriveAuth(true);
+        setAppState(null);
         setDriveAutoSyncEnabled(false);
-        showToast('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
+        setLoginErrorMessage('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
       } else {
         showToast('Google Drive’da yeni kayıt oluşturulamadı.');
       }
@@ -3215,9 +3882,10 @@ export default function App() {
       const message = err instanceof Error ? err.message : '';
       if (message === 'AUTH_REQUIRED') {
         setNeedsDriveAuth(true);
+        setAppState(null);
         setDriveAutoSyncEnabled(false);
         setDriveLoadOpen(false);
-        showToast('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
+        setLoginErrorMessage('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
       } else {
         setDriveFilesError('Google Drive dosyaları listelenemedi.');
       }
@@ -3249,22 +3917,24 @@ export default function App() {
       if (file.name === PRIMARY_DRIVE_FILE_NAME) {
         driveFileIdRef.current = file.id;
       }
-      const { savedAt, saveCount } = saveAppState(loaded);
+      const { state: migrated } = normalizeAndMigrateState(loaded);
+      const { savedAt, saveCount } = saveAppState(migrated);
       setAppState({
-        ...loaded,
+        ...migrated,
         lastSavedAt: savedAt,
         saveCount,
       });
-      setSelectedPersonId(loaded.people[0]?.id ?? '');
+      setSelectedPersonId(migrated.people[0]?.id ?? '');
       setDriveLoadOpen(false);
       showToast(`${file.name} dosyası Google Drive’dan yüklendi.`);
     } catch (err) {
       const message = err instanceof Error ? err.message : '';
       if (message === 'AUTH_REQUIRED') {
         setNeedsDriveAuth(true);
+        setAppState(null);
         setDriveAutoSyncEnabled(false);
         setDriveLoadOpen(false);
-        showToast('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
+        setLoginErrorMessage('Google Drive oturumu sona erdi. Lütfen tekrar giriş yapın.');
       } else {
         setDriveFilesError('Seçili dosya Google Drive’dan okunamadı.');
       }
@@ -3273,21 +3943,49 @@ export default function App() {
     }
   };
 
+  const handleAddAuthorizedEmail = (email: string) => {
+    const normalized = normalizeEmail(email);
+    setAppState((prev) => {
+      if (!prev) return prev;
+      const nextEmails = getAuthorizedEmails({
+        authorizedEmails: [...(prev.authorizedEmails ?? []), normalized],
+      });
+      return { ...prev, authorizedEmails: nextEmails };
+    });
+    showToast(`${normalized} yetkili Gmail listesine eklendi.`);
+  };
+
+  const handleRemoveAuthorizedEmail = (email: string) => {
+    const normalized = normalizeEmail(email);
+    if (normalized === PRIMARY_OWNER_EMAIL) return;
+    setAppState((prev) => {
+      if (!prev) return prev;
+      const nextEmails = getAuthorizedEmails(prev).filter((e) => e !== normalized);
+      return { ...prev, authorizedEmails: nextEmails };
+    });
+    showToast(`${normalized} yetkili Gmail listesinden çıkarıldı.`);
+  };
+
   const handleSelectPeriod = (periodId: string) => {
-    setAppState((prev) => ({ ...prev, activePeriodId: periodId }));
+    setAppState((prev) => (prev ? { ...prev, activePeriodId: periodId } : prev));
   };
 
   const handleUpdatePerson = (
     personId: string,
     patch: { name?: string; phone?: string }
   ) => {
-    setAppState((prev) => ({
-      ...prev,
-      people: prev.people.map((p) => (p.id === personId ? { ...p, ...patch } : p)),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            people: prev.people.map((p) => (p.id === personId ? { ...p, ...patch } : p)),
+          }
+        : prev
+    );
   };
 
   const handleAddPerson = (name: string, phone: string) => {
+    if (!appState) return;
     const maxOrder = appState.people.reduce((max, p) => Math.max(max, p.orderNo), 0);
     const newPerson: Person = {
       id: `person-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -3296,31 +3994,39 @@ export default function App() {
       phone,
     };
 
-    setAppState((prev) => ({
-      ...prev,
-      people: [...prev.people, newPerson],
-      periods: prev.periods.map((period) =>
-        period.status === 'open'
-          ? {
-              ...period,
-              accounts: {
-                ...period.accounts,
-                [newPerson.id]: createEmptyAccount(newPerson.id, 0),
-              },
-            }
-          : period
-      ),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            people: [...prev.people, newPerson],
+            periods: prev.periods.map((period) =>
+              period.status === 'open'
+                ? {
+                    ...period,
+                    accounts: {
+                      ...period.accounts,
+                      [newPerson.id]: createEmptyAccount(newPerson.id, 0),
+                    },
+                  }
+                : period
+            ),
+          }
+        : prev
+    );
 
     setSelectedPersonId(newPerson.id);
     showToast(`${name} kişi listesine eklendi.`);
   };
 
   const handleConfirmRemovePerson = (person: Person) => {
-    setAppState((prev) => ({
-      ...prev,
-      people: prev.people.filter((p) => p.id !== person.id),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            people: prev.people.filter((p) => p.id !== person.id),
+          }
+        : prev
+    );
     setPendingModal(null);
     showToast(`${person.name} listeden çıkarıldı.`);
   };
@@ -3332,10 +4038,14 @@ export default function App() {
       price,
       unit,
     };
-    setAppState((prev) => ({
-      ...prev,
-      products: [...prev.products, newProduct],
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            products: [...prev.products, newProduct],
+          }
+        : prev
+    );
     showToast(`${name} tüm kişiler için ürün listesine eklendi.`);
   };
 
@@ -3343,6 +4053,7 @@ export default function App() {
     productId: string,
     patch: { name?: string; price?: number; unit?: string }
   ) => {
+    if (!appState) return;
     const targetProduct = appState.products.find((p) => p.id === productId);
     const isPriceChanged =
       targetProduct !== undefined &&
@@ -3350,21 +4061,25 @@ export default function App() {
       patch.price !== targetProduct.price;
     const nowIso = new Date().toISOString();
 
-    setAppState((prev) => ({
-      ...prev,
-      products: prev.products.map((prod) => {
-        if (prod.id !== productId) return prod;
-        if (patch.price !== undefined && patch.price !== prod.price) {
-          return {
-            ...prod,
-            ...patch,
-            previousPrice: prod.price,
-            priceUpdatedAt: nowIso,
-          };
-        }
-        return { ...prod, ...patch };
-      }),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            products: prev.products.map((prod) => {
+              if (prod.id !== productId) return prod;
+              if (patch.price !== undefined && patch.price !== prod.price) {
+                return {
+                  ...prod,
+                  ...patch,
+                  previousPrice: prod.price,
+                  priceUpdatedAt: nowIso,
+                };
+              }
+              return { ...prod, ...patch };
+            }),
+          }
+        : prev
+    );
 
     if (isPriceChanged && targetProduct && patch.price !== undefined) {
       showToast(
@@ -3374,35 +4089,43 @@ export default function App() {
   };
 
   const handleConfirmRemoveProduct = (product: Product) => {
-    setAppState((prev) => ({
-      ...prev,
-      products: prev.products.filter((prod) => prod.id !== product.id),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            products: prev.products.filter((prod) => prod.id !== product.id),
+          }
+        : prev
+    );
     setPendingModal(null);
     showToast(`${product.name} ürün listesinden çıkarıldı.`);
   };
 
   const handleUpdatePaidAmount = (personId: string, paidAmount: number) => {
-    setAppState((prev) => ({
-      ...prev,
-      periods: prev.periods.map((period) => {
-        if (period.id !== prev.activePeriodId || period.status === 'closed') {
-          return period;
-        }
-        const existing = period.accounts[personId] ?? createEmptyAccount(personId, 0);
-        if (existing.isClosed) return period;
-        return {
-          ...period,
-          accounts: {
-            ...period.accounts,
-            [personId]: {
-              ...existing,
-              paidAmount,
-            },
-          },
-        };
-      }),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            periods: prev.periods.map((period) => {
+              if (period.id !== prev.activePeriodId || period.status === 'closed') {
+                return period;
+              }
+              const existing = period.accounts[personId] ?? createEmptyAccount(personId, 0);
+              if (existing.isClosed) return period;
+              return {
+                ...period,
+                accounts: {
+                  ...period.accounts,
+                  [personId]: {
+                    ...existing,
+                    paidAmount,
+                  },
+                },
+              };
+            }),
+          }
+        : prev
+    );
   };
 
   const handleSetTodayProductQty = (
@@ -3410,12 +4133,15 @@ export default function App() {
     productId: string,
     targetTodayQty: number
   ) => {
+    if (!appState) return;
     const product = appState.products.find((p) => p.id === productId);
     if (!product) return;
 
-    setAppState((prev) => ({
-      ...prev,
-      periods: prev.periods.map((period) => {
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            periods: prev.periods.map((period) => {
         if (period.id !== prev.activePeriodId || period.status === 'closed') {
           return period;
         }
@@ -3591,56 +4317,63 @@ export default function App() {
           },
         };
       }),
-    }));
+          }
+        : prev
+    );
   };
 
   const handleClearTodayPerson = (personId: string) => {
+    if (!appState) return;
     const todayKey = getLocalDateKey(new Date());
     const person = appState.people.find((p) => p.id === personId);
 
-    setAppState((prev) => ({
-      ...prev,
-      periods: prev.periods.map((period) => {
-        if (period.id !== prev.activePeriodId || period.status === 'closed') {
-          return period;
-        }
-        const existing = period.accounts[personId];
-        if (!existing || existing.isClosed) return period;
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            periods: prev.periods.map((period) => {
+              if (period.id !== prev.activePeriodId || period.status === 'closed') {
+                return period;
+              }
+              const existing = period.accounts[personId];
+              if (!existing || existing.isClosed) return period;
 
-        const todayLogs = existing.logs.filter(
-          (l) => getLocalDateKey(l.timestamp) === todayKey
-        );
-        if (todayLogs.length === 0) return period;
+              const todayLogs = existing.logs.filter(
+                (l) => getLocalDateKey(l.timestamp) === todayKey
+              );
+              if (todayLogs.length === 0) return period;
 
-        const nextQuantities = { ...existing.quantities };
-        let nextProductsTotal = existing.productsTotalAmount;
+              const nextQuantities = { ...existing.quantities };
+              let nextProductsTotal = existing.productsTotalAmount;
 
-        for (const log of todayLogs) {
-          nextQuantities[log.productId] = Math.max(
-            0,
-            (nextQuantities[log.productId] ?? 0) - log.deltaQty
-          );
-          nextProductsTotal = Math.max(0, nextProductsTotal - log.totalAmount);
-        }
+              for (const log of todayLogs) {
+                nextQuantities[log.productId] = Math.max(
+                  0,
+                  (nextQuantities[log.productId] ?? 0) - log.deltaQty
+                );
+                nextProductsTotal = Math.max(0, nextProductsTotal - log.totalAmount);
+              }
 
-        const pastLogs = existing.logs.filter(
-          (l) => getLocalDateKey(l.timestamp) !== todayKey
-        );
+              const pastLogs = existing.logs.filter(
+                (l) => getLocalDateKey(l.timestamp) !== todayKey
+              );
 
-        return {
-          ...period,
-          accounts: {
-            ...period.accounts,
-            [personId]: {
-              ...existing,
-              quantities: nextQuantities,
-              productsTotalAmount: nextProductsTotal,
-              logs: pastLogs,
-            },
-          },
-        };
-      }),
-    }));
+              return {
+                ...period,
+                accounts: {
+                  ...period.accounts,
+                  [personId]: {
+                    ...existing,
+                    quantities: nextQuantities,
+                    productsTotalAmount: nextProductsTotal,
+                    logs: pastLogs,
+                  },
+                },
+              };
+            }),
+          }
+        : prev
+    );
 
     if (person) {
       showToast(`${person.name} için bugünkü veri girişi temizlendi.`);
@@ -3648,27 +4381,31 @@ export default function App() {
   };
 
   const handleTogglePersonClosed = (personId: string) => {
-    setAppState((prev) => ({
-      ...prev,
-      periods: prev.periods.map((period) => {
-        if (period.id !== prev.activePeriodId || period.status === 'closed') {
-          return period;
-        }
-        const existing = period.accounts[personId] ?? createEmptyAccount(personId, 0);
-        const nextClosed = !existing.isClosed;
-        return {
-          ...period,
-          accounts: {
-            ...period.accounts,
-            [personId]: {
-              ...existing,
-              isClosed: nextClosed,
-              closedAt: nextClosed ? new Date().toISOString() : undefined,
-            },
-          },
-        };
-      }),
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            periods: prev.periods.map((period) => {
+              if (period.id !== prev.activePeriodId || period.status === 'closed') {
+                return period;
+              }
+              const existing = period.accounts[personId] ?? createEmptyAccount(personId, 0);
+              const nextClosed = !existing.isClosed;
+              return {
+                ...period,
+                accounts: {
+                  ...period.accounts,
+                  [personId]: {
+                    ...existing,
+                    isClosed: nextClosed,
+                    closedAt: nextClosed ? new Date().toISOString() : undefined,
+                  },
+                },
+              };
+            }),
+          }
+        : prev
+    );
   };
 
   const createNextPeriodFrom = (
@@ -3702,6 +4439,7 @@ export default function App() {
     const nowIso = new Date().toISOString();
 
     setAppState((prev) => {
+      if (!prev) return prev;
       const current = prev.periods.find((p) => p.id === prev.activePeriodId);
       if (!current || current.status === 'closed') return prev;
 
@@ -3759,14 +4497,19 @@ export default function App() {
   };
 
   const handleStartNewPeriodIfNoneOpen = () => {
+    if (!appState) return;
     const latest = appState.periods[appState.periods.length - 1];
     if (!latest || latest.status === 'open') return;
     const nextPeriod = createNextPeriodFrom(latest, appState.people, appState.products);
-    setAppState((prev) => ({
-      ...prev,
-      periods: [...prev.periods, nextPeriod],
-      activePeriodId: nextPeriod.id,
-    }));
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            periods: [...prev.periods, nextPeriod],
+            activePeriodId: nextPeriod.id,
+          }
+        : prev
+    );
     showToast(`${nextPeriod.label} dönemi açıldı.`);
   };
 
@@ -3784,13 +4527,14 @@ export default function App() {
         showToast('Geçersiz yedek dosyası formatı.');
         return;
       }
-      const { savedAt, saveCount } = saveAppState(parsed);
+      const { state: migrated } = normalizeAndMigrateState(parsed);
+      const { savedAt, saveCount } = saveAppState(migrated);
       setAppState({
-        ...parsed,
+        ...migrated,
         lastSavedAt: savedAt,
         saveCount,
       });
-      setSelectedPersonId(parsed.people[0]?.id ?? '');
+      setSelectedPersonId(migrated.people[0]?.id ?? '');
       showToast('Yedek dosyası başarıyla yüklendi.');
     } catch {
       showToast('Yedek dosyası okunamadı.');
@@ -3798,6 +4542,7 @@ export default function App() {
   };
 
   const closePeriodDetails = useMemo(() => {
+    if (!appState || !activePeriod) return [];
     let gross = 0;
     let paid = 0;
     let remaining = 0;
@@ -3815,7 +4560,22 @@ export default function App() {
       { label: 'Toplam Ödenen', value: formatCurrency(paid) },
       { label: 'Yeni Aya Devredecek Bakiye', value: formatCurrency(remaining) },
     ];
-  }, [activePeriod, appState.people]);
+  }, [activePeriod, appState]);
+
+  if (!isSessionUnlocked || !appState || !activePeriod) {
+    return (
+      <LoginGate
+        onLogin={() => void handleGoogleSignIn()}
+        onContinueWithoutDrive={
+          verifiedFallbackUser ? handleContinueWithoutDrive : undefined
+        }
+        verifiedUserEmail={verifiedFallbackUser?.email ?? null}
+        isBusy={isLoggingIn}
+        statusText={loginStatusText}
+        errorMessage={loginErrorMessage}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -3905,6 +4665,8 @@ export default function App() {
         onRequestDriveManualSave={() => setPendingModal({ type: 'drive-manual-save' })}
         onRequestDriveNewSnapshot={() => setPendingModal({ type: 'drive-new-snapshot' })}
         onOpenDriveLoadModal={handleOpenDriveLoadModal}
+        authorizedEmailsCount={getAuthorizedEmails(appState).length}
+        onOpenAuthorizedEmails={() => setAuthEmailsModalOpen(true)}
       />
 
       {toastMessage && (
@@ -4079,6 +4841,15 @@ export default function App() {
         onRefresh={() => void fetchDriveFilesList()}
         onConfirmLoadFile={(file) => void handleConfirmLoadDriveFile(file)}
         onClose={() => setDriveLoadOpen(false)}
+      />
+
+      <AuthorizedEmailsModal
+        isOpen={authEmailsModalOpen}
+        emails={getAuthorizedEmails(appState)}
+        currentUserEmail={driveUser?.email ?? null}
+        onAddEmail={handleAddAuthorizedEmail}
+        onRemoveEmail={handleRemoveAuthorizedEmail}
+        onClose={() => setAuthEmailsModalOpen(false)}
       />
     </div>
   );
